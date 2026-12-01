@@ -13,6 +13,8 @@ def main():
     p = argparse.ArgumentParser(description="Test sampling with IIO")
     p.add_argument("-b", "--blocks", type=int, default=8,
                    help="number of blocks to read (defaults to 8)")
+    p.add_argument("-l", "--length", type=int, default=SAMPLES_PER_BLOCK,
+                   help=f"length of the buffer (defaults to {SAMPLES_PER_BLOCK})")
     p.add_argument("-u", "--uri", type=str, default="local:",
                    help="URI to use for IIO context (defaults to 'local:')")
     p.add_argument("-c", "--channel", type=str, default="voltage0",
@@ -41,7 +43,7 @@ def main():
         buffer = dev.get_buffer()
         mask = iio.ChannelsMask(dev)
         mask.channels = [chan]
-        stream = iio.Stream(buffer, mask, SAMPLES_PER_BLOCK, BLOCKS_PER_STREAM)
+        stream = iio.Stream(buffer, mask, args.length, BLOCKS_PER_STREAM)
 
         for block_index in range(args.blocks):
             if args.progress:
