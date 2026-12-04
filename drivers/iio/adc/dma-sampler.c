@@ -18,10 +18,16 @@
 #define SAMPLER_SAMPLES_PER_WORD	4
 #define SAMPLER_BYTES_PER_WORD		8
 
-#define SAMPLER_BUFFER_SAMPLE_COUNT	SAMPLER_MAX_SAMPLE_COUNT
-#define SAMPLER_BUFFER_BYTE_COUNT	(SAMPLER_BUFFER_SAMPLE_COUNT / 	\
-					 SAMPLER_SAMPLES_PER_WORD * 	\
-					 SAMPLER_BYTES_PER_WORD)
+#define SAMPLER_HALF_BUFFER_SAMPLE_COUNT	\
+	SAMPLER_MAX_SAMPLE_COUNT
+
+#define SAMPLER_HALF_BUFFER_BYTE_COUNT		\
+	(SAMPLER_HALF_BUFFER_SAMPLE_COUNT /	\
+	 SAMPLER_SAMPLES_PER_WORD *		\
+	 SAMPLER_BYTES_PER_WORD)
+
+#define SAMPLER_FULL_BUFFER_SAMPLE_COUNT	\
+	(SAMPLER_HALF_BUFFER_SAMPLE_COUNT * 2)
 
 #define DMA_SOURCE_ADDRESS		0x80000000
 
@@ -90,10 +96,16 @@
 #define DMA_START_OPERATION_REG		0x004
 #define DMA_START_BIT_0			BIT(0)
 
+#define DMA_SAMPLER_RUNNING 	0	/* sampling in progress */
+#define DMA_SAMPLER_HALF	1	/* active half, used in submit() */
+#define DMA_SAMPLER_ACK_HALF0	2	/* may ack 1st half */
+#define DMA_SAMPLER_ACK_HALF1	3	/* may ack 2nd half */
+#define DMA_SAMPLER_NUM_FLAGS	4
+
 struct dma_sampler_state {
-	bool running;
+	DECLARE_BITMAP(flags, DMA_SAMPLER_NUM_FLAGS);
 	int irq, sampling_freq;
-	dma_addr_t first_half_addr;
+	size_t bytes_left;
 
 	struct iio_dma_buffer_queue queue;
 	struct list_head head;
@@ -251,7 +263,6 @@ static irqreturn_t dma_sampler_irq_handler(int irq, void *p)
 	struct iio_dev *indio_dev = p;
 	struct dma_sampler_state *st = iio_priv(indio_dev);
 	struct iio_dma_buffer_block *block;
-	unsigned int ack;
 	u32 status;
 
 	status = ioread32(st->dma_regs + DMA_INTR_0_STAT_REG);
@@ -270,10 +281,24 @@ static irqreturn_t dma_sampler_irq_handler(int irq, void *p)
 
 	if (block) {
 		iio_dma_buffer_block_done(block);
+		bool a = false, b = false;
 
-		ack = st->first_half_addr == block->phys_addr ?
-		      SAMPLER_ACK_HALF0_BIT : SAMPLER_ACK_HALF1_BIT;
-		dma_sampler_fpga_write(st, SAMPLER_ACK_REG, ack, true);
+		if (test_and_clear_bit(DMA_SAMPLER_ACK_HALF0, st->flags)) {
+			dma_sampler_fpga_write(st, SAMPLER_ACK_REG,
+					       SAMPLER_ACK_HALF0_BIT, true);
+			pr_info("irq: acked 1st half\n");
+			a = true;
+		}
+
+		if (test_and_clear_bit(DMA_SAMPLER_ACK_HALF1, st->flags)) {
+			dma_sampler_fpga_write(st, SAMPLER_ACK_REG,
+					       SAMPLER_ACK_HALF1_BIT, true);
+			pr_info("irq: acked 2nd half\n");
+			b = true;
+		}
+
+		if (!a && !b)
+			pr_info("irq: no ack\n");
 	}
 
 err:
@@ -283,14 +308,13 @@ err:
 	return IRQ_HANDLED;
 }
 
-static inline bool dma_sampler_buffer_is_ready(struct dma_sampler_state *st,
-					       unsigned int half)
+static inline bool dma_sampler_buffer_is_ready(struct dma_sampler_state *st)
 {
 	u64 status;
 
 	status = ioread64(st->sampler_regs + SAMPLER_STATUS_REG);
 
-	return status & (half ?
+	return status & (test_bit(DMA_SAMPLER_HALF, st->flags) ?
 			 SAMPLER_STATUS_HALF1_READY_BIT :
 			 SAMPLER_STATUS_HALF0_READY_BIT);
 }
@@ -299,15 +323,20 @@ static int dma_sampler_iio_dma_buffer_submit(struct iio_dma_buffer_queue *queue,
 					     struct iio_dma_buffer_block *block)
 {
 	struct dma_sampler_state *st = dev_get_drvdata(queue->dev);
-	unsigned int half;
+	size_t bytes, bytes_left = st->bytes_left;
 	u32 src, dst;
 
-	if (!st->running) {
-		st->first_half_addr = block->phys_addr;
+	block->bytes_used = block->size;
+
+	if (!test_and_set_bit(DMA_SAMPLER_RUNNING, st->flags)) {
+		bytes_left = SAMPLER_HALF_BUFFER_BYTE_COUNT;
+		clear_bit(DMA_SAMPLER_HALF, st->flags);
+		clear_bit(DMA_SAMPLER_ACK_HALF0, st->flags);
+		clear_bit(DMA_SAMPLER_ACK_HALF1, st->flags);
 
 		dma_sampler_fpga_write(st, SAMPLER_CONTROL_REG, 0, false);
 		dma_sampler_fpga_write(st, SAMPLER_CAPTURE_COUNT_REG,
-				       SAMPLER_BUFFER_SAMPLE_COUNT * 2, false);
+				       SAMPLER_FULL_BUFFER_SAMPLE_COUNT, false);
 
 		iowrite32(DMA_INTR_MASK_ALL,
 			  st->dma_regs + DMA_INTR_0_CLEAR_REG);
@@ -323,32 +352,63 @@ static int dma_sampler_iio_dma_buffer_submit(struct iio_dma_buffer_queue *queue,
 				       SAMPLER_ACK_HALF0_BIT, true);
 		dma_sampler_fpga_write(st, SAMPLER_ACK_REG,
 				       SAMPLER_ACK_HALF1_BIT, true);
-
-		st->running = true;
 	}
 
-	half = st->first_half_addr != block->phys_addr;
+	while (!dma_sampler_buffer_is_ready(st))
+		pr_info("submit: ... waiting for half: %d\n", test_bit(DMA_SAMPLER_HALF, st->flags));
 
-	/* Wait for buffer. */
-	while (!dma_sampler_buffer_is_ready(st, half))
-		;
+	size_t offset = SAMPLER_HALF_BUFFER_BYTE_COUNT - bytes_left;
+	if (test_bit(DMA_SAMPLER_HALF, st->flags))
+		offset += SAMPLER_HALF_BUFFER_BYTE_COUNT;
 
-	src = DMA_SOURCE_ADDRESS + half * SAMPLER_BUFFER_BYTE_COUNT;
+	src = DMA_SOURCE_ADDRESS + offset;
 	dst = block->phys_addr;
+
+	pr_info("submit: src: %x (offset: %zu), dst: %x\n", src, offset, dst);
 
 	scoped_guard(spinlock_irqsave, &queue->list_lock)
 		list_add_tail(&block->head, &st->head);
+
+	size_t b = bytes_left;
+
+	if (check_sub_overflow(bytes_left, block->bytes_used, &bytes)) {
+		block->bytes_used = bytes_left;
+		bytes_left = 0;
+	} else {
+		bytes_left = bytes;
+	}
+
+	pr_info("submit: bytes_left: %zu (%zu), bytes_used: %zu, half: %d\n",
+		b, bytes_left, block->bytes_used,
+		test_bit(DMA_SAMPLER_HALF, st->flags));
+
+	if (!bytes_left) {
+		bytes_left = SAMPLER_HALF_BUFFER_BYTE_COUNT;
+
+		if (test_and_change_bit(DMA_SAMPLER_HALF, st->flags)) {
+			set_bit(DMA_SAMPLER_ACK_HALF1, st->flags);
+			pr_info("submit: sampled 2nd half\n");
+		} else {
+			set_bit(DMA_SAMPLER_ACK_HALF0, st->flags);
+			pr_info("submit: sampled 1st half\n");
+		}
+	}
+
+	if (!block->bytes_used)
+		goto out;
 
 	/* Setup and start transfer. */
 	iowrite32(DMA_INTR_MASK_ALL, st->dma_regs + DMA_INTR_0_CLEAR_REG);
 	iowrite32(src, st->dma_regs + DMA_DESC_0_SOURCE_ADDR_REG);
 	iowrite32(dst, st->dma_regs + DMA_DESC_0_DEST_ADDR_REG);
-	iowrite32(SAMPLER_BUFFER_BYTE_COUNT,
-		  st->dma_regs + DMA_DESC_0_BYTE_COUNT_REG);
+	iowrite32(block->bytes_used, st->dma_regs + DMA_DESC_0_BYTE_COUNT_REG);
 	iowrite32(DMA_DESC_0_CONFIG, st->dma_regs + DMA_DESC_0_CONFIG_REG);
 	mmiowb();
 
 	iowrite32(DMA_START_BIT_0, st->dma_regs + DMA_START_OPERATION_REG);
+
+out:
+	st->bytes_left = bytes_left;
 
 	return 0;
 }
@@ -359,17 +419,24 @@ static void dma_sampler_iio_dma_buffer_abort(struct iio_dma_buffer_queue *queue)
 
 	iio_dma_buffer_block_list_abort(queue, &st->head);
 
-	if (st->running) {
+	if (test_and_clear_bit(DMA_SAMPLER_RUNNING, st->flags))
 		dma_sampler_fpga_write(st, SAMPLER_CONTROL_REG, 0, true);
-
-		st->running = false;
-	}
 }
 
 static const struct iio_dma_buffer_ops dma_sampler_iio_dma_buffer_ops = {
 	.submit = dma_sampler_iio_dma_buffer_submit,
 	.abort = dma_sampler_iio_dma_buffer_abort,
 };
+
+static int dma_sampler_iio_buffer_set_length(struct iio_buffer *buffer,
+					     unsigned int length)
+{
+	/* Cap the length to avoid an invalid state. */
+	if (length > SAMPLER_FULL_BUFFER_SAMPLE_COUNT)
+		length = SAMPLER_FULL_BUFFER_SAMPLE_COUNT;
+
+	return iio_dma_buffer_set_length(buffer, length);
+}
 
 static int dma_sampler_iio_buffer_enable(struct iio_buffer *buffer,
 					 struct iio_dev *indio_dev)
@@ -402,7 +469,7 @@ static const struct iio_buffer_access_funcs
 	.read = iio_dma_buffer_read,
 	.write = iio_dma_buffer_write,
 	.set_bytes_per_datum = iio_dma_buffer_set_bytes_per_datum,
-	.set_length = iio_dma_buffer_set_length,
+	.set_length = dma_sampler_iio_buffer_set_length,
 	.request_update = iio_dma_buffer_request_update,
 	.enable = dma_sampler_iio_buffer_enable,
 	.disable = iio_dma_buffer_disable,
@@ -463,7 +530,7 @@ static int dma_sampler_probe(struct platform_device *pdev)
 	st->queue.buffer.attrs = NULL;
 	st->queue.buffer.access = &dma_sampler_iio_buffer_access_funcs;
 
-	st->queue.buffer.length = SAMPLER_BUFFER_SAMPLE_COUNT * 2;
+	st->queue.buffer.length = SAMPLER_FULL_BUFFER_SAMPLE_COUNT;
 	st->queue.buffer.watermark = st->queue.buffer.length / 2;
 	st->queue.buffer.direction = IIO_BUFFER_DIRECTION_IN;
 
